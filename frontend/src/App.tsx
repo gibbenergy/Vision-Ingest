@@ -1,400 +1,93 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef } from 'react'
 import FileUpload from './components/FileUpload'
 import ResultDisplay from './components/ResultDisplay'
-
-interface ResultItem {
-  filename: string
-  status: 'pending' | 'processing' | 'success' | 'error'
-  rawMarkdown?: string
-  parsedJson?: object
-  error?: string
-  processingTime?: number
-  fileUrl?: string
-}
-
-interface SystemInfo {
-  cudaAvailable: boolean
-  gpuName?: string
-  vramTotal?: number
-  vramUsed?: number
-  ramTotal?: number
-  ramUsed?: number
-}
+import { runFiles } from './processing'
+import { useLeaveQuestion } from './useLeaveQuestion'
+import { useServer } from './useServer'
+import { version } from '../package.json'
+import type { ResultItem, RunSettings } from './types'
 
 function App() {
   const [results, setResults] = useState<ResultItem[]>([])
   const [isProcessing, setIsProcessing] = useState(false)
-  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null)
-  const abortControllerRef = useRef<AbortController | null>(null)
+  const { state: serverState, hardware } = useServer()
+  const run = useRef<AbortController | null>(null) // stops the run that is going on
+  const stopping = useRef<Promise<unknown>>(Promise.resolve())
+  const lastId = useRef(0)
+  const removed = useRef(new Set<number>())
+  useLeaveQuestion(results.some(r => r.edited))
 
-  useEffect(() => {
-    const fetchSystemInfo = () => {
-      fetch('/api/health')
-        .then(res => res.json())
-        .then(data => {
-          setSystemInfo({
-            cudaAvailable: data.cuda_available,
-            gpuName: data.gpu_name,
-            vramTotal: data.vram_total,
-            vramUsed: data.vram_used,
-            ramTotal: data.ram_total,
-            ramUsed: data.ram_used
-          })
-        })
-        .catch(() => {})
+  const changeResult = (id: number, changes: Partial<ResultItem>) => {
+    setResults(prev => prev.map(r => r.id === id ? { ...r, ...changes } : r))
+  }
+
+  /** Takes cards off the page and gives back the memory of their previews. */
+  const dropResults = (items: ResultItem[]) => {
+    const ids = new Set(items.map(item => item.id))
+    for (const { id, fileUrl } of items) {
+      removed.current.add(id)
+      URL.revokeObjectURL(fileUrl)
     }
-    fetchSystemInfo()
-    const interval = setInterval(fetchSystemInfo, 5000) // Update every 5s
-    return () => clearInterval(interval)
-  }, [])
+    setResults(prev => prev.filter(r => !ids.has(r.id)))
+  }
 
-  type ProcessingMode = 'performance' | 'batch' | 'lowvram'
-  type OCRQuality = 'tiny' | 'small' | 'base' | 'large'
-
-  const handleStart = async (files: File[], model: string, template: string, contextWindow: number, mode: ProcessingMode, quality: OCRQuality = 'base') => {
+  const handleStart = async (files: File[], settings: RunSettings) => {
+    const thisRun = new AbortController()
+    run.current = thisRun
     setIsProcessing(true)
-    abortControllerRef.current = new AbortController()
 
-    // Initialize results for all files with preview URLs
-    const initialResults: ResultItem[] = files.map(f => ({
-      filename: f.name,
-      status: 'pending',
-      fileUrl: URL.createObjectURL(f)
+    const items = files.map((file): ResultItem => ({
+      id: ++lastId.current,
+      file,
+      fileUrl: URL.createObjectURL(file),
+      status: 'pending'
     }))
-    setResults(initialResults)
+    // Earlier results stay. Only a card without a result makes room when its file runs again
+    dropResults(results.filter(r => r.status !== 'success' && files.includes(r.file)))
+    setResults(prev => [...items, ...prev])
 
-    switch (mode) {
-      case 'performance':
-        // Both models in VRAM, process sequentially
-        await handleNormalProcessing(files, model, template, contextWindow, quality)
-        break
-      case 'batch':
-        // OCR all, unload, then parse all
-        await handleBatchProcessing(files, model, template, contextWindow, quality)
-        break
-      case 'lowvram':
-        // Unload after each file
-        await handleLowVramProcessing(files, model, template, contextWindow, quality)
-        break
-    }
+    await stopping.current // otherwise the server could stop this run instead of the last one
+    await runFiles(items, settings, {
+      signal: thisRun.signal,
+      isRemoved: id => removed.current.has(id),
+      change: changeResult
+    })
 
-    setIsProcessing(false)
-    abortControllerRef.current = null
-  }
-
-  const handleNormalProcessing = async (files: File[], model: string, template: string, contextWindow: number, quality: string) => {
-    for (let i = 0; i < files.length; i++) {
-      if (abortControllerRef.current?.signal.aborted) break
-
-      const file = files[i]
-      
-      setResults(prev => prev.map((r, idx) => 
-        idx === i ? { ...r, status: 'processing' } : r
-      ))
-
-      const startTime = Date.now()
-
-      try {
-        const formData = new FormData()
-        formData.append('file', file)
-
-        const params = new URLSearchParams({ 
-          llm_model: model, 
-          template,
-          context_window: contextWindow.toString(),
-          quality
-        })
-        const response = await fetch(`/api/ocr/process?${params}`, {
-          method: 'POST',
-          body: formData,
-          signal: abortControllerRef.current?.signal
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json()
-          throw new Error(errorData.detail || 'Processing failed')
-        }
-
-        const data = await response.json()
-        const processingTime = Date.now() - startTime
-
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'success',
-            rawMarkdown: data.raw_output,
-            parsedJson: data.parsed_data,
-            processingTime
-          } : r
-        ))
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          setResults(prev => prev.map((r, idx) => 
-            idx === i ? { ...r, status: 'pending' } : r
-          ))
-          break
-        }
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'error',
-            error: err instanceof Error ? err.message : 'Unknown error'
-          } : r
-        ))
-      }
-    }
-  }
-
-  const handleBatchProcessing = async (files: File[], model: string, template: string, contextWindow: number, quality: string) => {
-    const markdownResults: { index: number; markdown: string; startTime: number }[] = []
-
-    // Phase 1: OCR all files
-    for (let i = 0; i < files.length; i++) {
-      if (abortControllerRef.current?.signal.aborted) break
-
-      const file = files[i]
-      
-      setResults(prev => prev.map((r, idx) => 
-        idx === i ? { ...r, status: 'processing' } : r
-      ))
-
-      const startTime = Date.now()
-
-      try {
-        const formData = new FormData()
-        formData.append('file', file)
-
-        const response = await fetch(`/api/ocr/extract?quality=${quality}`, {
-          method: 'POST',
-          body: formData,
-          signal: abortControllerRef.current?.signal
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json()
-          throw new Error(errorData.detail || 'OCR failed')
-        }
-
-        const data = await response.json()
-        
-        // Store markdown for phase 2
-        markdownResults.push({ index: i, markdown: data.markdown, startTime })
-        
-        // Update status to show OCR complete, waiting for parse
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? { ...r, rawMarkdown: data.markdown, status: 'pending' } : r
-        ))
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') break
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'error',
-            error: err instanceof Error ? err.message : 'OCR failed'
-          } : r
-        ))
-      }
-    }
-
-    if (abortControllerRef.current?.signal.aborted) return
-
-    // Phase 2: Unload vision model to free VRAM
-    try {
-      await fetch('/api/ocr/unload', { method: 'POST' })
-    } catch (e) {
-      console.warn('Failed to unload OCR model:', e)
-    }
-
-    // Phase 3: Parse all markdown with LLM
-    for (const { index, markdown, startTime } of markdownResults) {
-      if (abortControllerRef.current?.signal.aborted) break
-
-      setResults(prev => prev.map((r, idx) => 
-        idx === index ? { ...r, status: 'processing' } : r
-      ))
-
-      try {
-        const response = await fetch('/api/llm/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            markdown,
-            filename: files[index].name,
-            llm_model: model,
-            template,
-            context_window: contextWindow
-          }),
-          signal: abortControllerRef.current?.signal
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json()
-          throw new Error(errorData.detail || 'Parse failed')
-        }
-
-        const data = await response.json()
-        const processingTime = Date.now() - startTime
-
-        setResults(prev => prev.map((r, idx) => 
-          idx === index ? {
-            ...r,
-            status: 'success',
-            parsedJson: data.parsed_data,
-            processingTime
-          } : r
-        ))
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') break
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === index ? {
-            ...r,
-            status: 'error',
-            error: err instanceof Error ? err.message : 'Parse failed'
-          } : r
-        ))
-      }
-    }
-  }
-
-  const handleLowVramProcessing = async (files: File[], model: string, template: string, contextWindow: number, quality: string) => {
-    // Process each file: OCR -> unload -> parse -> repeat
-    for (let i = 0; i < files.length; i++) {
-      if (abortControllerRef.current?.signal.aborted) break
-
-      const file = files[i]
-      const startTime = Date.now()
-      
-      // Step 1: OCR this file
-      setResults(prev => prev.map((r, idx) => 
-        idx === i ? { ...r, status: 'processing' } : r
-      ))
-
-      let markdown = ''
-      try {
-        const formData = new FormData()
-        formData.append('file', file)
-
-        const response = await fetch(`/api/ocr/extract?quality=${quality}`, {
-          method: 'POST',
-          body: formData,
-          signal: abortControllerRef.current?.signal
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json()
-          throw new Error(errorData.detail || 'OCR failed')
-        }
-
-        const data = await response.json()
-        markdown = data.markdown
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? { ...r, rawMarkdown: markdown } : r
-        ))
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') break
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'error',
-            error: err instanceof Error ? err.message : 'OCR failed'
-          } : r
-        ))
-        continue
-      }
-
-      // Step 2: Unload vision model
-      try {
-        await fetch('/api/ocr/unload', { method: 'POST' })
-      } catch (e) {
-        console.warn('Failed to unload OCR model:', e)
-      }
-
-      // Step 3: Parse with LLM
-      try {
-        const response = await fetch('/api/llm/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            markdown,
-            filename: file.name,
-            llm_model: model,
-            template,
-            context_window: contextWindow
-          }),
-          signal: abortControllerRef.current?.signal
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json()
-          throw new Error(errorData.detail || 'Parse failed')
-        }
-
-        const data = await response.json()
-        const processingTime = Date.now() - startTime
-
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'success',
-            parsedJson: data.parsed_data,
-            processingTime
-          } : r
-        ))
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') break
-        
-        setResults(prev => prev.map((r, idx) => 
-          idx === i ? {
-            ...r,
-            status: 'error',
-            error: err instanceof Error ? err.message : 'Parse failed'
-          } : r
-        ))
-      }
+    if (run.current === thisRun) {
+      run.current = null
+      setIsProcessing(false)
     }
   }
 
   const handleStop = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort()
-    }
-    // Reset all 'processing' items to 'pending' so spinners stop
-    setResults(prev => prev.map(r => 
-      r.status === 'processing' ? { ...r, status: 'pending' } : r
+    run.current?.abort()
+    run.current = null
+    // Vite's dev proxy does not forward client disconnects to the backend,
+    // so explicitly ask the server to stop.
+    stopping.current = fetch('/api/ocr/cancel', { method: 'POST' }).catch(() => {})
+    setResults(prev => prev.map(r =>
+      r.status === 'processing' || r.status === 'pending' ? { ...r, status: 'stopped' } : r
     ))
     setIsProcessing(false)
   }
 
-  const handleRemoveResult = (index: number) => {
-    setResults(prev => {
-      const result = prev[index]
-      if (result.fileUrl) {
-        URL.revokeObjectURL(result.fileUrl)
-      }
-      return prev.filter((_, i) => i !== index)
-    })
-  }
-
-  const handleUpdateResult = (index: number, parsedJson: object) => {
-    setResults(prev => prev.map((r, i) => 
-      i === index ? { ...r, parsedJson } : r
-    ))
+  const handleRemove = (items: ResultItem[]) => {
+    const edited = items.filter(item => item.edited).length
+    const question = items.length === 1 ? `Remove ${items[0].file.name}?` : `Remove all ${items.length} results?`
+    const warning = edited > 0 ? ` You made changes that aren't saved as a file yet${items.length > 1 ? ` (${edited})` : ''}.` : ''
+    if ((items.length > 1 || edited > 0) && !window.confirm(question + warning)) return
+    dropResults(items)
   }
 
   return (
     <div className="app">
       <header className="app-header">
         <div className="header-brand">
-          <h1>VisionIngest <span style={{ fontSize: '0.5em', opacity: 0.6 }}>v1.0</span></h1>
+          <h1>VisionIngest <span style={{ fontSize: '0.5em', opacity: 0.6 }}>v{version}</span></h1>
           <p>Document Parser</p>
         </div>
         
-        {systemInfo && systemInfo.cudaAvailable && (
+        {hardware?.cuda_available && (
           <div className="hardware-panel">
             <div className="hardware-header">
               <span className="hardware-label">HARDWARE</span>
@@ -403,31 +96,31 @@ function App() {
                 LIVE
               </span>
             </div>
-            <div className="hardware-gpu">{systemInfo.gpuName || 'GPU'}</div>
+            <div className="hardware-gpu">{hardware.gpu_name || 'GPU'}</div>
             <div className="hardware-stats">
               <div className="stat-row">
                 <span className="stat-label">VRAM</span>
                 <div className="stat-bar">
                   <div 
                     className="stat-fill vram" 
-                    style={{ width: `${((systemInfo.vramUsed || 0) / (systemInfo.vramTotal || 1)) * 100}%` }}
+                    style={{ width: `${((hardware.vram_used || 0) / (hardware.vram_total || 1)) * 100}%` }}
                   ></div>
                 </div>
                 <span className="stat-value">
-                  {((systemInfo.vramUsed || 0) / 1024).toFixed(1)} / {((systemInfo.vramTotal || 0) / 1024).toFixed(0)} GB
+                  {((hardware.vram_used || 0) / 1024).toFixed(1)} / {((hardware.vram_total || 0) / 1024).toFixed(0)} GB
                 </span>
               </div>
-              {systemInfo.ramTotal && (
+              {hardware.ram_total && (
                 <div className="stat-row">
                   <span className="stat-label">RAM</span>
                   <div className="stat-bar">
                     <div 
                       className="stat-fill ram" 
-                      style={{ width: `${((systemInfo.ramUsed || 0) / (systemInfo.ramTotal || 1)) * 100}%` }}
+                      style={{ width: `${((hardware.ram_used || 0) / (hardware.ram_total || 1)) * 100}%` }}
                     ></div>
                   </div>
                   <span className="stat-value">
-                    {((systemInfo.ramUsed || 0) / 1024).toFixed(1)} / {((systemInfo.ramTotal || 0) / 1024).toFixed(0)} GB
+                    {((hardware.ram_used || 0) / 1024).toFixed(1)} / {((hardware.ram_total || 0) / 1024).toFixed(0)} GB
                   </span>
                 </div>
               )}
@@ -442,11 +135,12 @@ function App() {
             onStart={handleStart}
             onStop={handleStop}
             isProcessing={isProcessing}
+            serverState={serverState}
           />
         </div>
 
         <div className="panel results-panel">
-          <ResultDisplay results={results} onRemove={handleRemoveResult} onUpdate={handleUpdateResult} />
+          <ResultDisplay results={results} isProcessing={isProcessing} onRemove={handleRemove} onChange={changeResult} />
           {results.length === 0 && (
             <div className="empty-results">
               <p>Upload documents and click Start to begin extraction</p>

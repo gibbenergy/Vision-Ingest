@@ -1,0 +1,3 @@
+# Windows only finds the jump labels in .bat files reliably with its own line endings. Without this,
+# the ZIP from GitHub has the other ones
+*.bat text eol=crlf

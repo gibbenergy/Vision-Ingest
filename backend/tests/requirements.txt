@@ -1,0 +1,18 @@
+# What the server tests need. There is no OCR model, PyTorch or graphics card in here:
+# the tests use stand-ins for those (see helpers.py).
+
+# The same versions as the app. test_project.py checks that they stay the same.
+fastapi==0.168.3
+uvicorn==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-multipart==0.0.37
+pypdfium2==5.16.0
+ollama==0.6.5
+loguru==0.8.0
+psutil==7.2.2
+opencv-python==4.14.0.94
+
+# Only for the tests
+pytest==9.2.0
+httpx==0.29.0

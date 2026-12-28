@@ -1,5 +1,9 @@
 import { useState, useEffect, DragEvent } from 'react'
-import { HelpCircle, Zap, Layers, MemoryStick, ScanEye } from 'lucide-react'
+import { HelpCircle, Zap, Layers, MemoryStick } from 'lucide-react'
+import GetModels from './GetModels'
+import { askServer } from '../api'
+import type { ProcessingMode, RunSettings } from '../types'
+import type { ServerState } from '../useServer'
 
 interface OllamaModel {
   name: string
@@ -17,21 +21,14 @@ interface TemplateCategories {
   [category: string]: { id: string; name: string }[]
 }
 
-type ProcessingMode = 'performance' | 'batch' | 'lowvram'
-type OCRQuality = 'tiny' | 'small' | 'base' | 'large'
-
 interface FileUploadProps {
-  onStart: (files: File[], model: string, template: string, contextWindow: number, mode: ProcessingMode, quality: OCRQuality) => void
+  onStart: (files: File[], settings: RunSettings) => void
   onStop: () => void
   isProcessing: boolean
+  serverState: ServerState
 }
 
-const OCR_QUALITY_PRESETS = [
-  { id: 'tiny' as OCRQuality, size: 512, tokens: 64, label: 'Tiny', time: '~8s', color: '#888' },
-  { id: 'small' as OCRQuality, size: 640, tokens: 100, label: 'Small', time: '~12s', color: '#aaa' },
-  { id: 'base' as OCRQuality, size: 1024, tokens: 256, label: 'Base', time: '~25s', color: '#00d9ff' },
-  { id: 'large' as OCRQuality, size: 1280, tokens: 400, label: 'Large', time: '~40s', color: '#00ff88' }
-]
+const MAX_FILE_MB = 10 // the server has the same limit: max_file_size in backend/config.py
 
 const PROCESSING_MODES = [
   {
@@ -39,7 +36,7 @@ const PROCESSING_MODES = [
     name: 'Performance',
     icon: Zap,
     color: '#00ff88',
-    description: 'Both vision and language models stay in VRAM. Fastest processing but requires 16GB+ VRAM.',
+    description: 'Both vision and language models stay in VRAM. Fastest, but needs about 4 GB of VRAM more than the language model alone.',
     short: 'Max speed, high VRAM'
   },
   {
@@ -55,14 +52,22 @@ const PROCESSING_MODES = [
     name: 'Low VRAM',
     icon: MemoryStick,
     color: '#ff9f43',
-    description: 'Unload vision model after each file before language model parsing. Slowest but works with 8GB VRAM.',
+    description: 'Unload vision model after each file before language model parsing. Slowest, but works with 8 GB of VRAM and a small language model.',
     short: 'Unload after each file'
   }
 ]
 
-function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
+const SERVER_MESSAGES: Partial<Record<ServerState, string>> = {
+  connecting: 'Connecting to the server...',
+  silent: "The server isn't answering. Its window \"VisionIngest - Backend\" may show why.",
+  loading: 'Loading the OCR model. You can already choose your files...',
+  failed: 'The OCR model couldn\'t be loaded. The window "VisionIngest - Backend" shows why.'
+}
+
+function FileUpload({ onStart, onStop, isProcessing, serverState }: FileUploadProps) {
   const [isDragging, setIsDragging] = useState(false)
   const [files, setFiles] = useState<File[]>([])
+  const [tooLarge, setTooLarge] = useState<string[]>([])
   const [models, setModels] = useState<OllamaModel[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [categories, setCategories] = useState<TemplateCategories>({})
@@ -70,86 +75,49 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
   const [selectedTemplate, setSelectedTemplate] = useState<string>('resume')
   const [contextWindow, setContextWindow] = useState<number>(8192)
   const [processingMode, setProcessingMode] = useState<ProcessingMode>('performance')
-  const [hoveredMode, setHoveredMode] = useState<ProcessingMode | null>(null)
-  const [ocrQuality, setOcrQuality] = useState<OCRQuality>('base')
   const [loadingModels, setLoadingModels] = useState(true)
+  const [modelProblem, setModelProblem] = useState('')
   const [loadingTemplates, setLoadingTemplates] = useState(true)
-  const [backendStatus, setBackendStatus] = useState<'connecting' | 'loading_model' | 'ready'>('connecting')
+  const answers = serverState !== 'connecting' && serverState !== 'silent'
 
+  const loadModels = async (select = selectedModel) => {
+    setLoadingModels(true)
+    try {
+      const data = await askServer('/api/ollama/models', {})
+      setModels(data.models)
+      if (data.models.length > 0) {
+        const names: string[] = data.models.map((m: OllamaModel) => m.name)
+        // Ollama adds ":latest" to a name without a size
+        setSelectedModel(names.find(name => name === select || name === `${select}:latest`) ?? names[0])
+        setModelProblem('')
+      } else if (data.status === 'success') {
+        setModelProblem('Ollama has no AI models yet. Choose one with "Get more AI models".')
+      } else {
+        setModelProblem("Ollama isn't running. Start it first.")
+      }
+    } catch (err) {
+      setModelProblem((err as Error).message)
+    }
+    setLoadingModels(false)
+  }
+
+  const loadTemplates = async () => {
+    const data = await askServer('/api/templates', {}).catch(() => null)
+    if (!data) return // the server just stopped. This runs again when it's back
+    setTemplates(data.templates)
+    setCategories(data.categories)
+    // Stay on Resume, unless its template isn't there
+    const ids: string[] = data.templates.map((t: Template) => t.id)
+    setSelectedTemplate(chosen => ids.includes(chosen) ? chosen : ids[0] ?? chosen)
+    setLoadingTemplates(false)
+  }
+
+  // Fill the menus as soon as the server answers, and again after it was closed and started again
   useEffect(() => {
-    // Retry fetch with exponential backoff
-    const fetchWithRetry = async (
-      url: string,
-      onSuccess: (data: any) => void,
-      onFinally: () => void,
-      maxRetries = 30,
-      baseDelay = 1000
-    ) => {
-      for (let attempt = 0; attempt < maxRetries; attempt++) {
-        try {
-          const res = await fetch(url)
-          if (res.ok) {
-            const data = await res.json()
-            onSuccess(data)
-            onFinally()
-            return
-          }
-        } catch {
-          // Connection refused - backend not ready
-        }
-        // Wait before retry (1s, 1s, 1s... keeps trying)
-        await new Promise(r => setTimeout(r, baseDelay))
-      }
-      onFinally()
-    }
-
-    // Check backend health status with model_loaded flag
-    const checkHealth = async () => {
-      for (let attempt = 0; attempt < 60; attempt++) {
-        try {
-          const res = await fetch('/api/health')
-          if (res.ok) {
-            const data = await res.json()
-            if (data.model_loaded) {
-              setBackendStatus('ready')
-              return
-            } else {
-              setBackendStatus('loading_model')
-            }
-          }
-        } catch {
-          setBackendStatus('connecting')
-        }
-        await new Promise(r => setTimeout(r, 1000))
-      }
-    }
-    checkHealth()
-
-    fetchWithRetry(
-      '/api/ollama/models',
-      (data) => {
-        if (data.status === 'success' && data.models.length > 0) {
-          setModels(data.models)
-          setSelectedModel(data.models[0].name)
-        }
-      },
-      () => setLoadingModels(false)
-    )
-
-    fetchWithRetry(
-      '/api/templates',
-      (data) => {
-        if (data.status === 'success') {
-          setTemplates(data.templates || [])
-          setCategories(data.categories || {})
-          if (data.templates?.length > 0) {
-            setSelectedTemplate(data.templates[0].id)
-          }
-        }
-      },
-      () => setLoadingTemplates(false)
-    )
-  }, [])
+    if (!answers) return
+    loadModels()
+    loadTemplates()
+  }, [answers])
 
   const isValidFile = (file: File) => {
     const allowedTypes = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp']
@@ -160,27 +128,21 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
     return existingFiles.some(f => f.name === file.name && f.size === file.size)
   }
 
+  const addFiles = (added: FileList) => {
+    const valid = Array.from(added).filter(isValidFile)
+    const fits = (file: File) => file.size <= MAX_FILE_MB * 1024 * 1024
+    setTooLarge(valid.filter(f => !fits(f)).map(f => f.name))
+    setFiles(prev => [...prev, ...valid.filter(f => fits(f) && !isDuplicate(f, prev))])
+  }
+
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     setIsDragging(false)
-    const droppedFiles = Array.from(e.dataTransfer.files).filter(isValidFile)
-    if (droppedFiles.length > 0) {
-      setFiles(prev => {
-        const newFiles = droppedFiles.filter(f => !isDuplicate(f, prev))
-        return [...prev, ...newFiles]
-      })
-    }
+    addFiles(e.dataTransfer.files)
   }
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = e.target.files
-    if (selectedFiles) {
-      const validFiles = Array.from(selectedFiles).filter(isValidFile)
-      setFiles(prev => {
-        const newFiles = validFiles.filter(f => !isDuplicate(f, prev))
-        return [...prev, ...newFiles]
-      })
-    }
+    if (e.target.files) addFiles(e.target.files)
     e.target.value = ''
   }
 
@@ -198,7 +160,7 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
     if (isProcessing) {
       onStop()
     } else if (files.length > 0) {
-      onStart(files, selectedModel, selectedTemplate, contextWindow, processingMode, ocrQuality)
+      onStart(files, { model: selectedModel, template: selectedTemplate, contextWindow, mode: processingMode })
     }
   }
 
@@ -206,21 +168,18 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
     <div className="upload-container">
       <h2>Upload Documents</h2>
 
-      {backendStatus !== 'ready' && (
-        <div className="backend-loading-banner">
-          <div className="loading-spinner" />
-          <span>
-            {backendStatus === 'connecting'
-              ? 'Connecting to backend...'
-              : 'Loading DeepSeek-OCR-2 model (this may take 15-30s)...'}
-          </span>
+      {serverState !== 'ready' && (
+        <div className={`backend-loading-banner ${serverState}`} role="status">
+          {(serverState === 'connecting' || serverState === 'loading') && <div className="loading-spinner" />}
+          <span>{SERVER_MESSAGES[serverState]}</span>
         </div>
       )}
 
       <div className="selectors-row">
         <div className="selector">
-          <label>Document Type:</label>
+          <label htmlFor="document-type">Document Type:</label>
           <select
+            id="document-type"
             value={selectedTemplate}
             onChange={(e) => setSelectedTemplate(e.target.value)}
             disabled={isProcessing || loadingTemplates}
@@ -244,8 +203,9 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
         </div>
 
         <div className="selector">
-          <label>LLM Model:</label>
+          <label htmlFor="llm-model">LLM Model:</label>
           <select
+            id="llm-model"
             value={selectedModel}
             onChange={(e) => setSelectedModel(e.target.value)}
             disabled={isProcessing || loadingModels}
@@ -260,13 +220,23 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
               ))
             )}
           </select>
+          <GetModels installed={models.map(m => m.name)} onInstalled={loadModels} />
         </div>
       </div>
 
+      {!loadingModels && modelProblem && (
+        <div className="model-problem" role="alert">
+          <span>{modelProblem}</span>
+          <button onClick={() => loadModels()}>Retry</button>
+        </div>
+      )}
+
       <div className="selectors-row single">
         <div className="selector">
-          <label>Context Window (tokens):</label>
+          <label htmlFor="context-window">Context Window (tokens):</label>
           <select
+            id="context-window"
+            aria-describedby="context-window-help"
             value={contextWindow}
             onChange={(e) => setContextWindow(Number(e.target.value))}
             disabled={isProcessing}
@@ -278,109 +248,52 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
             <option value={65536}>64K (65,536)</option>
             <option value={131072}>128K (131,072)</option>
           </select>
+          <p className="selector-help" id="context-window-help">
+            Has to hold the whole document and the answer. A larger one needs more graphics memory.
+          </p>
         </div>
       </div>
 
       <div className="processing-mode-section">
         <div className="mode-header">
-          <label>Processing Mode</label>
+          <span id="mode-label">Processing Mode</span>
           <div className="mode-tooltip-trigger">
             <HelpCircle size={14} />
-            <div className="mode-tooltip">
+            <div className="mode-tooltip" id="mode-help">
               Choose how to manage GPU memory during processing. Performance mode is fastest but needs more VRAM.
             </div>
           </div>
         </div>
         
-        <div className="mode-options">
+        <div className="mode-options" role="group" aria-labelledby="mode-label" aria-describedby="mode-help">
           {PROCESSING_MODES.map((mode) => {
             const Icon = mode.icon
             const isSelected = processingMode === mode.id
-            const isHovered = hoveredMode === mode.id
-            
             return (
-              <div
-                key={mode.id}
-                className={`mode-option ${isSelected ? 'selected' : ''}`}
-                onClick={() => !isProcessing && setProcessingMode(mode.id)}
-                onMouseEnter={() => setHoveredMode(mode.id)}
-                onMouseLeave={() => setHoveredMode(null)}
-                style={{ 
-                  borderColor: isSelected ? mode.color : undefined,
-                  opacity: isProcessing ? 0.5 : 1
-                }}
-              >
-                <div className="mode-icon" style={{ color: mode.color }}>
-                  <Icon size={20} />
-                </div>
-                <div className="mode-info">
-                  <span className="mode-name">{mode.name}</span>
-                  <span className="mode-short">{mode.short}</span>
-                </div>
-                <div className="mode-help">
-                  <HelpCircle size={14} />
-                  {isHovered && (
-                    <div className="mode-description">
-                      {mode.description}
-                    </div>
-                  )}
-                </div>
+              <div key={mode.id} className="mode-choice">
+                <button
+                  className={`mode-option ${isSelected ? 'selected' : ''}`}
+                  aria-pressed={isSelected}
+                  aria-describedby={`mode-${mode.id}`}
+                  disabled={isProcessing}
+                  onClick={() => setProcessingMode(mode.id)}
+                  style={{ borderColor: isSelected ? mode.color : undefined }}
+                >
+                  <span className="mode-icon" style={{ color: mode.color }}>
+                    <Icon size={20} />
+                  </span>
+                  <span className="mode-info">
+                    <span className="mode-name">{mode.name}</span>
+                    <span className="mode-short">{mode.short}</span>
+                  </span>
+                  <span className="mode-help">
+                    <HelpCircle size={14} />
+                  </span>
+                </button>
+                <div className="mode-description" id={`mode-${mode.id}`}>{mode.description}</div>
               </div>
             )
           })}
-        </div>
-      </div>
-
-      <div className="ocr-quality-section">
-        <div className="mode-header">
-          <label>OCR Quality</label>
-          <div className="mode-tooltip-trigger">
-            <HelpCircle size={14} />
-            <div className="mode-tooltip">
-              Higher quality uses more vision tokens for better accuracy on dense documents, but takes longer.
-            </div>
-          </div>
-        </div>
-        
-        <div className="quality-slider">
-          <div className="quality-track">
-            {OCR_QUALITY_PRESETS.map((preset, idx) => {
-              const isSelected = ocrQuality === preset.id
-              const selectedIdx = OCR_QUALITY_PRESETS.findIndex(p => p.id === ocrQuality)
-              const isActive = idx <= selectedIdx
-              
-              return (
-                <div
-                  key={preset.id}
-                  className={`quality-step ${isSelected ? 'selected' : ''} ${isActive ? 'active' : ''}`}
-                  onClick={() => !isProcessing && setOcrQuality(preset.id)}
-                  style={{ opacity: isProcessing ? 0.5 : 1 }}
-                >
-                  <div 
-                    className="quality-dot"
-                    style={{ 
-                      backgroundColor: isActive ? preset.color : '#333',
-                      boxShadow: isSelected ? `0 0 8px ${preset.color}` : 'none'
-                    }}
-                  />
-                  <span className="quality-label">{preset.label}</span>
-                  <span className="quality-size">{preset.size}px</span>
-                </div>
-              )
-            })}
-            <div 
-              className="quality-track-fill" 
-              style={{ 
-                width: `${(OCR_QUALITY_PRESETS.findIndex(p => p.id === ocrQuality) / (OCR_QUALITY_PRESETS.length - 1)) * 100}%`,
-                backgroundColor: OCR_QUALITY_PRESETS.find(p => p.id === ocrQuality)?.color 
-              }}
-            />
-          </div>
-          <div className="quality-info">
-            <ScanEye size={16} />
-            <span>{OCR_QUALITY_PRESETS.find(p => p.id === ocrQuality)?.tokens} vision tokens</span>
-            <span className="quality-time">{OCR_QUALITY_PRESETS.find(p => p.id === ocrQuality)?.time}/page</span>
-          </div>
         </div>
       </div>
 
@@ -402,11 +315,12 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
         />
         
         {files.length === 0 ? (
-          <div className="drop-placeholder">
-            <div className="drop-icon">+</div>
-            <p>Drop files here or click to browse</p>
-            <span>PDF, PNG, JPG, WebP (max 10MB each)</span>
-          </div>
+          // A click goes on to the drop zone around it, which opens the file window
+          <button className="drop-placeholder" disabled={isProcessing}>
+            <span className="drop-icon" aria-hidden="true">+</span>
+            <span className="drop-title">Drop files here or click to browse</span>
+            <span className="drop-limits">PDF, PNG, JPG, WebP (max {MAX_FILE_MB} MB each)</span>
+          </button>
         ) : (
           <div className="file-grid">
             {files.map((file, index) => (
@@ -415,8 +329,9 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
                   className="file-remove" 
                   onClick={(e) => { e.stopPropagation(); removeFile(index) }}
                   disabled={isProcessing}
+                  aria-label={`Remove ${file.name}`}
                 >
-                  x
+                  ×
                 </button>
                 <div className="file-icon">{getFileIcon(file)}</div>
                 <div className="file-name" title={file.name}>
@@ -424,18 +339,24 @@ function FileUpload({ onStart, onStop, isProcessing }: FileUploadProps) {
                 </div>
               </div>
             ))}
-            <div className="file-card add-more">
-              <div className="file-icon">+</div>
-              <div className="file-name">Add more</div>
-            </div>
+            <button className="file-card add-more" disabled={isProcessing}>
+              <span className="file-icon" aria-hidden="true">+</span>
+              <span className="file-name">Add more</span>
+            </button>
           </div>
         )}
       </div>
 
+      {tooLarge.length > 0 && (
+        <p className="file-warning" role="alert">
+          Not added, because the limit is {MAX_FILE_MB} MB per file: {tooLarge.join(', ')}
+        </p>
+      )}
+
       <button
         className={`action-btn ${isProcessing ? 'stop' : 'start'}`}
         onClick={handleStartStop}
-        disabled={files.length === 0 && !isProcessing}
+        disabled={!isProcessing && (files.length === 0 || models.length === 0)}
       >
         {isProcessing ? 'Stop' : 'Start Processing'}
       </button>

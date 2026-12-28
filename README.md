@@ -5,166 +5,82 @@
 <h1 align="center">VisionIngest</h1>
 
 <p align="center">
-  <strong>AI-Powered Document Parser | PDF to JSON | OCR + LLM Pipeline</strong>
+  <strong>Turn PDFs, scans and photos into structured JSON, entirely on your own computer.</strong>
 </p>
 
 <p align="center">
-  Extract structured data from PDFs and images using DeepSeek-OCR-2 and local LLMs.
-  <br/>
-  100% local processing. No cloud APIs. Your data stays private.
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11+-blue?logo=python" alt="Python"/>
-  <img src="https://img.shields.io/badge/CUDA-12.8-green?logo=nvidia" alt="CUDA"/>
+  <img src="https://img.shields.io/badge/Python-3.14-blue?logo=python" alt="Python"/>
+  <img src="https://img.shields.io/badge/CUDA-13.0-green?logo=nvidia" alt="CUDA"/>
   <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react" alt="React"/>
-  <img src="https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi" alt="FastAPI"/>
+  <img src="https://img.shields.io/badge/FastAPI-0.168-009688?logo=fastapi" alt="FastAPI"/>
   <img src="https://img.shields.io/badge/License-BSL--1.1-orange" alt="License"/>
 </p>
 
----
+1. **Read:** PP-DocLayoutV3 finds the parts of each page, such as titles, text and tables, and GLM-OCR reads them.
+2. **Understand:** a local LLM in Ollama fills in the fields for the document type you chose.
+3. **Check:** you see the result next to the original, correct it if needed, and save it as JSON.
 
-## What is VisionIngest?
-
-VisionIngest is a **local-first document parsing application** that converts PDFs, scanned documents, and images into structured JSON data. It uses a two-stage AI pipeline:
-
-1. **Vision Model (Eyes)**: DeepSeek-OCR-2 extracts text and layout as markdown
-2. **Language Model (Brain)**: Local LLM (via Ollama) converts markdown to structured JSON
-
-**No data leaves your machine.** Perfect for sensitive documents like resumes, contracts, invoices, and medical records.
-
----
-
-## Screenshots
+Your documents never leave your computer.
 
 <p align="center">
-  <img src="assets/app_1.jpg" alt="VisionIngest Upload Interface" width="100%"/>
-  <br/>
-  <em>Upload interface with document type selection, processing modes, and OCR quality control</em>
+  <img src="assets/app_1.jpg" alt="Choosing the document type, AI model and processing mode" width="53%"/>
+  <img src="assets/app_2.jpg" alt="The original document next to the editable JSON" width="44%"/>
 </p>
 
-<p align="center">
-  <img src="assets/app_2.jpg" alt="VisionIngest Results View" width="100%"/>
-  <br/>
-  <em>Side-by-side view: Original document vs. Extracted JSON (editable)</em>
-</p>
+## What's new in 1.1
 
----
+- **Better and lighter OCR:** GLM-OCR replaces DeepSeek-OCR-2. In a test with 24 made-up pages, it read 23 without a mistake instead of 17, in about a third of the time and with 3 GB of graphics memory instead of 13 GB.
+- **Easier setup:** only Ollama has to be installed. `start.bat` gets everything else, in the versions the app was tested with.
+- **AI models on the page:** browse and download Ollama models, and see which ones fit your graphics card.
+- **Long documents:** nothing is cut off silently any more. If a document doesn't fit, the page says what to change.
+- **Your work stays:** results and edits are kept when you start a new run.
+- **Safer:** only your own computer can reach the app, and packages with known security problems are updated.
 
-## Key Features
+See the [changelog](CHANGELOG.md) for the details.
 
-| Feature | Description |
-|---------|-------------|
-| **Multi-Document Support** | Resumes, invoices, receipts, contracts, business cards, and more |
-| **100% Local Processing** | No cloud APIs - your data never leaves your machine |
-| **GPU Accelerated** | CUDA support for fast processing on NVIDIA GPUs |
-| **Flexible Processing Modes** | Performance, Batch, and Low VRAM modes for any hardware |
-| **Adjustable OCR Quality** | 4 presets from fast (512px) to high-quality (1280px) |
-| **Editable JSON Output** | Edit extracted data directly in the UI |
-| **REST API** | Full API for integration with other applications |
-| **Modern Web UI** | React-based interface with real-time GPU monitoring |
+## Quick start
 
----
+You need Windows, about 20 GB of free space, and an NVIDIA graphics card (GTX 16 series, RTX 20 series or newer) with driver 580 or newer.
 
-## Supported Document Types
+1. Install [Ollama](https://ollama.com) 0.12.6 or newer: `winget install Ollama.Ollama`
+2. Run `start.bat`. The first time, it downloads about 5 GB into this folder. If it's interrupted, run it again.
+3. The browser opens by itself. Click **Get more AI models** and choose one, for example `gpt-oss:20b`.
 
-- **HR & Recruiting**: Resumes, CVs, Cover Letters
-- **Finance**: Invoices, Receipts, Bank Statements
-- **Legal**: Contracts, NDAs, Agreements
-- **Business**: Business Cards, Reports, Forms
-- **Academic**: Transcripts, Certificates, Research Papers
-- **Custom**: Add your own templates with JSON schema + prompt
+The page runs at `http://127.0.0.1:27462`. You can change the ports in `ports.json`.
 
----
+## Processing modes
 
-## Technology Stack
+| Mode | How it works | Graphics memory |
+|------|--------------|-----------------|
+| **Performance** | Keeps both models loaded. Fastest. | The AI model and 4 GB for OCR |
+| **Batch** | Reads all files first, then fills in the fields. | The larger of the two |
+| **Low VRAM** | Swaps the models for every file. Slowest. | The larger of the two |
 
-| Component | Technology |
-|-----------|------------|
-| **Vision Model** | DeepSeek-OCR-2 (Visual Causal Flow architecture) |
-| **Language Model** | Local LLM via Ollama (gpt-oss, llama3, mistral, etc.) |
-| **Backend** | FastAPI (Python 3.11+) |
-| **Frontend** | React 18 + TypeScript + Vite |
-| **GPU** | CUDA 12.8 with Flash Attention 2 |
-| **Package Manager** | uv (10x faster than pip) |
+`gpt-oss:20b` uses about 12 GB, so Performance mode needs about 16 GB with it.
 
----
+**Context Window** has to hold the whole document and the answer. The default of 8K tokens is enough for a few pages. A larger one needs more graphics memory.
 
-## Quick Start
+## Document types
 
-### 1. Install Ollama (One-Time)
+These 24 types are in the **Document Type** menu:
 
-```bash
-# Windows
-winget install Ollama.Ollama
+- **Business**: Resume/CV, Receipt, Invoice, Purchase Order, Business Card, Contract
+- **Identity**: ID Card / Driver's License, Passport, Visa
+- **Financial**: Bank Statement, Tax Form (W-2/1099), Pay Stub
+- **Medical**: Medical Bill, Prescription, Lab Results
+- **Education**: Academic Transcript, Diploma/Certificate, Report Card
+- **Shipping**: Shipping Label, Bill of Lading, Customs Declaration
+- **Real Estate**: Lease Agreement
+- **Hospitality**: Restaurant Menu, Restaurant Bill
 
-# Pull a model
-ollama pull gpt-oss
-```
+To add your own, copy a pair of files in `backend/templates`: the `.json` file has the fields, and the `.txt` file has the instructions for the AI model. After a restart, your type is in the menu under **Other**.
 
-### 2. Download the OCR Model (One-Time)
+## For developers
 
-```bash
-download_model.bat
-```
+FastAPI server in `backend`, React and TypeScript page in `frontend`. The REST API is described at `http://127.0.0.1:27461/docs`. `run_tests.bat` runs all tests, without a graphics card or Ollama.
 
-### 3. Start the Application
-
-```bash
-start.bat
-```
-
-That's it! The browser opens automatically at `http://localhost:5173`
-
----
-
-## Processing Modes
-
-| Mode | Description | VRAM Usage |
-|------|-------------|------------|
-| **Performance** | Both models stay in VRAM. Fastest. | 16+ GB |
-| **Batch** | OCR all files first, then parse all. Good for multiple files. | 12+ GB |
-| **Low VRAM** | Unload OCR after each file. Slowest but works on 8GB. | 8 GB |
-
----
-
-## OCR Quality Presets
-
-| Preset | Resolution | Speed | Best For |
-|--------|------------|-------|----------|
-| **Tiny** | 512px | ~8s/page | Quick previews, simple docs |
-| **Small** | 640px | ~12s/page | Standard documents |
-| **Base** | 1024px | ~25s/page | Most documents (default) |
-| **Large** | 1280px | ~40s/page | Dense text, fine print |
-
----
-
-## Project Structure
-
-```
-VisionIngest/
-├── backend/              # FastAPI application
-│   ├── templates/        # Document templates (JSON schemas + prompts)
-│   ├── ocr_adapter.py    # DeepSeek-OCR-2 adapter
-│   ├── llm_parser.py     # LLM parser adapter
-│   └── main.py           # API endpoints
-├── frontend/             # React UI
-│   └── src/
-│       ├── components/   # UI components
-│       └── App.tsx       # Main app
-├── models/               # AI models (downloaded separately)
-├── assets/               # Images for README
-├── start.bat             # One-click startup script
-└── requirements.txt      # Python dependencies
-```
-
----
+Models: [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) (MIT) and [PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors) (Apache 2.0).
 
 ## License
 
-**Business Source License 1.1**
-
-- Non-commercial use only
-- Converts to Apache 2.0 on 2029-01-01
-
-See [LICENSE](LICENSE) for full terms.
+[Business Source License 1.1](LICENSE): non-commercial use only. It becomes Apache 2.0 on 2029-01-01.

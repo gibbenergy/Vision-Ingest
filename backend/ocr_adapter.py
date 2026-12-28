@@ -1,142 +1,250 @@
-"""Adapter for DeepSeek-OCR-2 integration."""
+"""Runs the OCR step: opens a document, and has its pages read one at a time."""
 import asyncio
+import gc
+import math
+import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 import torch
 from loguru import logger
-import fitz  # PyMuPDF
 import cv2
 import numpy as np
+import pypdfium2 as pdfium
+from pypdfium2.raw import FPDF_ERR_PASSWORD
 
-from config import settings, get_ocr_quality_settings
+from config import OCR_MODELS, settings
+from logs import log_failure
 from models import OCRMetadata, PDFAnalysis
 from preprocessor import preprocess_image_memory
 
 
-class DeepSeekOCRAdapter:
-    """Wrapper for DeepSeek-OCR-2 model (Eyes - extracts markdown)."""
+# Pages of a PDF become pictures with twice as many pixels as they have points, about 144 per inch
+PDF_SCALE = 2.0
+
+# All PDF work happens on this one thread, because the PDF package can't handle several at once
+_pdf_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf")
+
+
+async def in_background(work, *args):
+    """Do slow PDF work without keeping the server from answering other requests."""
+    return await asyncio.get_running_loop().run_in_executor(_pdf_thread, work, *args)
+
+
+class InvalidDocumentError(ValueError):
+    """Raised when an uploaded PDF/image is damaged, empty, locked, or exceeds limits."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _read_image_dimensions(image_path: Path) -> Optional[tuple[int, int]]:
+    """Read (width, height) from PNG, JPEG, or WebP headers without decoding pixel data."""
+    with open(image_path, "rb") as f:
+        header = f.read(30)
+        if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", header[16:24])
+            return w, h
+
+        if len(header) >= 30 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+            chunk = header[12:16]
+            if chunk == b"VP8X":
+                w = int.from_bytes(header[24:27], "little") + 1
+                h = int.from_bytes(header[27:30], "little") + 1
+                return w, h
+            if chunk == b"VP8 " and header[23:26] == b"\x9d\x01\x2a":
+                w, h = struct.unpack("<HH", header[26:30])
+                return w & 0x3FFF, h & 0x3FFF
+            if chunk == b"VP8L" and header[20:21] == b"\x2f":
+                bits = struct.unpack("<I", header[21:25])[0]
+                return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+
+        if header[:2] == b"\xff\xd8":
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                if not b:
+                    break
+                while b != b"\xff":
+                    b = f.read(1)
+                    if not b:
+                        return None
+                while b == b"\xff":
+                    b = f.read(1)
+                    if not b:
+                        return None
+                marker = b[0]
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    continue
+                seg_len_bytes = f.read(2)
+                if len(seg_len_bytes) < 2:
+                    break
+                seg_len = struct.unpack(">H", seg_len_bytes)[0]
+                if seg_len < 2:
+                    break
+                if (0xC0 <= marker <= 0xCF) and marker not in (0xC4, 0xC8, 0xCC):
+                    sof = f.read(5)
+                    if len(sof) < 5:
+                        break
+                    h, w = struct.unpack(">HH", sof[1:5])
+                    return w, h
+                f.seek(seg_len - 2, 1)
+    return None
+
+
+def _read_image(image_path: Path) -> Optional[np.ndarray]:
+    """Like cv2.imread, which can't open a file in a folder with letters such as "ü" in its name."""
+    return cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def _open_pdf(pdf_path: Path) -> pdfium.PdfDocument:
+    """Open a PDF and raise InvalidDocumentError for damaged, locked, empty, or oversized files."""
+    try:
+        doc = pdfium.PdfDocument(pdf_path)
+        doc.init_forms()  # otherwise what was typed into a form is missing on the pages
+    except pdfium.PdfiumError as e:
+        if e.err_code == FPDF_ERR_PASSWORD:
+            raise InvalidDocumentError(
+                "This PDF is password-protected. Please unlock it before uploading.",
+                status_code=400,
+            ) from e
+        log_failure("A PDF couldn't be opened", e)
+        raise InvalidDocumentError("This PDF is damaged or empty.", status_code=400) from e
+
+    page_count = len(doc)
+    if page_count == 0:
+        doc.close()
+        raise InvalidDocumentError("This PDF is damaged or empty.", status_code=400)
+
+    if page_count > settings.max_pages:
+        doc.close()
+        raise InvalidDocumentError(
+            f"This PDF has {page_count} pages. The limit is {settings.max_pages} pages.",
+            status_code=413,
+        )
+
+    return doc
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when the OCR model cannot be loaded."""
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when the client disconnects or cancels an active OCR job."""
+
+
+class OCRAdapter:
+    """The "Eyes" step: from a PDF or picture to its text. page_reader.py has the models."""
 
     def __init__(self):
         """Initialize the OCR adapter."""
-        self.model = None
-        self.tokenizer = None
+        self.reader = None
+        self._loading = False
+        self._failed = False
         self.device = settings.device if torch.cuda.is_available() else "cpu"
-        logger.info(f"Initializing DeepSeek-OCR-2 on device: {self.device}")
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._cancel_generation = 0
+        self._active_tasks: set[asyncio.Task] = set()
+        logger.info(f"The OCR model will run on: {self.device}")
+
+    def _get_lock(self) -> asyncio.Lock:
+        """Return the asyncio.Lock for the currently running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    @property
+    def cancel_generation(self) -> int:
+        """Monotonic counter incremented on every /api/ocr/cancel request."""
+        return self._cancel_generation
+
+    def register_cancellable_task(self, task: asyncio.Task) -> None:
+        """Track an active async step (such as Ollama chat) so Stop can cancel it immediately."""
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    def request_cancel(self) -> None:
+        """Cancel all running and queued OCR/LLM jobs started before this Stop."""
+        self._cancel_generation += 1
+        for task in list(self._active_tasks):
+            if not task.done():
+                task.cancel()
         
-    def load_model(self):
-        """Load the DeepSeek-OCR-2 model using official method."""
-        try:
-            from transformers import AutoModel, AutoTokenizer
-
-            local_model_path = Path(settings.model_path)
-            if not local_model_path.exists():
-                logger.error(f"Model not found at {local_model_path}")
-                logger.error("Please run download_model.bat first!")
-                return False
-
-            model_source = str(local_model_path)
-            logger.info(f"Loading DeepSeek-OCR-2 from: {model_source}")
-
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_source,
-                trust_remote_code=True
-            )
-
-            # Try loading with flash_attention_2 for better performance
-            try:
-                self.model = AutoModel.from_pretrained(
-                    model_source,
-                    _attn_implementation='flash_attention_2',
-                    trust_remote_code=True,
-                    use_safetensors=True,
-                    local_files_only=True
-                )
-                logger.info("Loaded with Flash Attention 2")
-            except Exception as fa_err:
-                logger.warning(f"Flash Attention 2 not available: {fa_err}")
-                logger.info("Falling back to standard attention")
-                self.model = AutoModel.from_pretrained(
-                    model_source,
-                    trust_remote_code=True,
-                    use_safetensors=True,
-                    local_files_only=True
-                )
-
-            if self.device == "cuda":
-                self.model = self.model.eval().cuda().to(torch.bfloat16)
-            else:
-                self.model = self.model.eval().to(torch.bfloat16)
-
-            logger.info(f"DeepSeek-OCR-2 loaded successfully on {self.device}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to load model: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
+    def load_model(self) -> bool:
+        """Load the OCR model. If that fails, the server window shows why."""
+        # complete.txt is written after the whole download, see get_model.py
+        missing = [name for name in OCR_MODELS if not (settings.models_dir / name / "complete.txt").exists()]
+        if missing:
+            logger.error(f"Not completely downloaded: {', '.join(missing)}. Run start.bat, which downloads the rest.")
             return False
+        try:
+            from page_reader import PageReader  # takes seconds, so only when it's needed
+            self.reader = PageReader(settings.models_dir, self.device)
+        except Exception:
+            logger.exception("The OCR model couldn't be loaded")
+            return False
+        logger.info(f"The OCR model is loaded on {self.device}")
+        return True
     
     def is_loaded(self) -> bool:
         """Check if model is loaded."""
-        return self.model is not None
+        return self.reader is not None
     
-    def _run_inference_sync(self, image_path: str, output_path: str, base_size: int = 1024) -> str:
-        """Run model inference synchronously (called via asyncio.to_thread)."""
-        import sys
-        from io import StringIO
-
-        # DeepSeek-OCR-2 prompt format with grounding for layout preservation
-        ocr_prompt = "<image>\n<|grounding|>Convert the document to markdown."
-
-        old_stdout = sys.stdout
-        sys.stdout = captured_output = StringIO()
-
+    @property
+    def state(self) -> str:
+        """For the page: ready, loading, failed, or away while the AI model needs the graphics memory."""
+        if self.is_loaded():
+            return "ready"
+        return "loading" if self._loading else "failed" if self._failed else "away"
+    
+    async def _load(self) -> bool:
+        """Load the OCR model in a worker thread, so the server keeps answering."""
+        self._loading = True
         try:
-            self.model.infer(
-                self.tokenizer,
-                prompt=ocr_prompt,
-                image_file=image_path,
-                output_path=output_path,
-                base_size=base_size,
-                image_size=768,  # DeepSeek-OCR-2 optimal patch size
-                crop_mode=settings.use_crop_mode,
-                save_results=False
-            )
+            self._failed = not await asyncio.to_thread(self.load_model)
         finally:
-            sys.stdout = old_stdout
-
-        raw_output = captured_output.getvalue()
-
-        # Clean output
-        lines = raw_output.split('\n')
-        clean_lines = []
-        for line in lines:
-            if any(skip in line for skip in ['BASE:', 'PATCHES:', '===', 'image size:', 'tokens', 'compression']):
-                continue
-            if '<|ref|>' in line or '<|det|>' in line or '<|grounding|>' in line:
-                continue
-            clean_lines.append(line)
-
-        result = '\n'.join(clean_lines).strip()
-        # Sanitize for UTF-8 compatibility
-        result = result.encode('utf-8', errors='replace').decode('utf-8')
-        return result
+            self._loading = False
+        return not self._failed
+    
+    def _render_page(self, doc: pdfium.PdfDocument, page_num: int) -> np.ndarray:
+        """Turn one PDF page into a cleaned-up picture, no larger than max_page_pixels."""
+        try:
+            page = doc[page_num]
+            width, height = page.get_size()
+            scale = PDF_SCALE
+            if width * height > 0:
+                scale = min(scale, math.sqrt(settings.max_page_pixels / (width * height)))
+            bitmap = page.render(scale=scale)
+        except pdfium.PdfiumError as e:
+            log_failure("A page of a PDF couldn't be opened", e)
+            raise InvalidDocumentError(f"Page {page_num + 1} of this PDF is damaged.", status_code=400) from e
+        img = bitmap.to_numpy().copy()  # the package reuses its own memory. The colours are BGR, like in OpenCV
+        # Closed here and not later by Python itself, because that could happen on another thread
+        bitmap.close()
+        page.close()
+        return preprocess_image_memory(img)
     
     async def analyze_pdf(self, pdf_path: Path) -> PDFAnalysis:
         """Analyze PDF to determine if OCR is needed."""
+        return await in_background(self._analyze_pdf, pdf_path)
+    
+    def _analyze_pdf(self, pdf_path: Path) -> PDFAnalysis:
+        doc = _open_pdf(pdf_path)
         try:
-            doc = fitz.open(pdf_path)
             page_count = len(doc)
-            first_page = doc[0]
-            text = first_page.get_text()
+            text = doc[0].get_textpage().get_text_bounded()
             text_length = len(text.strip())
             extractability_score = min(1.0, text_length / 1000)
             requires_ocr = extractability_score < 0.3
             pdf_type = "scanned" if requires_ocr else "text"
             estimated_time = page_count * (8000 if requires_ocr else 500)
-            doc.close()
-            
+
             return PDFAnalysis(
                 pdf_type=pdf_type,
                 requires_ocr=requires_ocr,
@@ -144,134 +252,143 @@ class DeepSeekOCRAdapter:
                 estimated_time_ms=estimated_time,
                 text_extractability_score=extractability_score
             )
-        except Exception as e:
-            logger.error(f"PDF analysis failed: {e}")
+        except InvalidDocumentError:
             raise
+        except Exception as e:
+            log_failure("A PDF couldn't be checked", e)
+            raise InvalidDocumentError("This PDF is damaged or empty.", status_code=400) from e
+        finally:
+            doc.close()
     
-    async def extract_markdown(self, file_path: Path, quality: str = "base") -> tuple[str, OCRMetadata]:
+    async def ensure_loaded(self) -> None:
+        """Load the OCR model if it isn't already loaded."""
+        if not self.is_loaded():
+            logger.info("Loading the OCR model...")
+            if not await self._load():
+                raise ModelUnavailableError(
+                    "The OCR model couldn't be loaded. Check that it is downloaded and there is enough memory."
+                )
+
+    async def load_model_async(self) -> bool:
+        """Load the OCR model under the shared lock, so a document that comes early waits for it."""
+        async with self._get_lock():
+            return await self._load()
+
+    async def unload_model_async(self) -> None:
+        """Unload the OCR model under the shared lock so it can't interrupt an active job."""
+        async with self._get_lock():
+            await asyncio.to_thread(self.unload_model)
+
+    async def extract_markdown(
+        self,
+        file_path: Path,
+        is_cancelled=None,
+        cancel_generation: Optional[int] = None,
+    ) -> tuple[str, OCRMetadata]:
         """
-        Extract markdown from PDF or image using DeepSeek-OCR-2.
+        Read the text of a PDF or picture. Tables are HTML in it, and titles have a # in front.
         This is the "Eyes" step - just OCR, no parsing.
         
         Args:
             file_path: Path to PDF or image file
-            quality: OCR quality preset ('tiny', 'small', 'base', 'large')
+            is_cancelled: Optional async callable returning True if the caller disconnected
+            cancel_generation: Generation snapshot taken when the request arrived
         """
-        start_time = time.time()
-        quality_settings = get_ocr_quality_settings(quality)
-        base_size = quality_settings["base_size"]
-        matrix_scale = quality_settings["matrix_scale"]
-        logger.info(f"Using OCR quality: {quality} (base_size={base_size}, matrix={matrix_scale}x)")
-        
-        if not self.is_loaded():
-            raise RuntimeError("DeepSeek-OCR-2 model is not loaded")
-        
-        try:
-            logger.info(f"Extracting markdown from: {file_path}")
+        my_gen = self._cancel_generation if cancel_generation is None else cancel_generation
+
+        def stopped() -> bool:
+            return self._cancel_generation != my_gen
+
+        async def _check_cancelled() -> None:
+            if stopped() or (is_cancelled is not None and await is_cancelled()):
+                raise JobCancelledError("Job cancelled")
+
+        async def read_page(page: np.ndarray) -> str:
+            await _check_cancelled()
+            text = await asyncio.to_thread(self.reader.read, page, stopped)
+            await _check_cancelled()
+            return text
+
+        async with self._get_lock():
+            await _check_cancelled()
+            start_time = time.time()
+            await self.ensure_loaded()
             
             all_markdown = []
-            output_path = str(settings.temp_dir)
             file_ext = file_path.suffix.lower()
             
             # Check if it's an image or PDF
             if file_ext in ['.png', '.jpg', '.jpeg', '.webp']:
                 # Direct image processing
                 logger.info("Processing image file directly")
-                
-                # Load and preprocess in memory
-                img = cv2.imread(str(file_path))
-                if img is not None:
-                    logger.info("Applying preprocessing to image")
-                    img = preprocess_image_memory(img)
-                    temp_image_path = settings.temp_dir / f"temp_preprocessed_{file_path.stem}.png"
-                    cv2.imwrite(str(temp_image_path), img)
-                    image_paths = [(str(temp_image_path), True)]
-                else:
-                    # Fallback to original if imread fails
-                    image_paths = [(str(file_path), False)]
                 page_count = 1
+                
+                # OpenCV goes by the content, not the name, and would open other formats too
+                dims = _read_image_dimensions(file_path)
+                if dims is None:
+                    raise InvalidDocumentError(
+                        "This image is damaged, or it isn't really a PNG, JPEG or WebP image.", status_code=400
+                    )
+                if dims[0] * dims[1] > settings.max_page_pixels:
+                    raise InvalidDocumentError(
+                        "This image is too large to process safely.",
+                        status_code=413,
+                    )
+                
+                img = await asyncio.to_thread(_read_image, file_path)
+                if img is None:
+                    raise InvalidDocumentError("This image appears to be damaged or unreadable.", status_code=400)
+                if img.shape[0] * img.shape[1] > settings.max_page_pixels:
+                    raise InvalidDocumentError(
+                        "This image is too large to process safely.",
+                        status_code=413,
+                    )
+                
+                img = await asyncio.to_thread(preprocess_image_memory, img)
+                all_markdown.append(await read_page(img))
             else:
-                # PDF - convert to images with preprocessing
-                doc = fitz.open(str(file_path))
-                page_count = len(doc)
-                logger.info(f"PDF has {page_count} pages")
-                
-                image_paths = []
-                for page_num in range(page_count):
-                    page = doc[page_num]
-                    # Render at 2x for better quality
-                    pix = page.get_pixmap(matrix=fitz.Matrix(matrix_scale, matrix_scale))
+                # PDF - render one page at a time, scaling down oversized pages to fit max_page_pixels
+                doc = await in_background(_open_pdf, file_path)
+                try:
+                    page_count = len(doc)
+                    logger.info(f"PDF has {page_count} pages")
                     
-                    # Convert pixmap to numpy array for preprocessing
-                    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-                    if pix.n == 4:  # RGBA
-                        img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
-                    elif pix.n == 3:  # RGB
-                        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-                    
-                    # Apply preprocessing
-                    logger.info(f"Preprocessing page {page_num + 1}")
-                    img = preprocess_image_memory(img)
-                    
-                    # Save preprocessed image
-                    temp_image_path = settings.temp_dir / f"temp_ocr_page_{page_num}.png"
-                    cv2.imwrite(str(temp_image_path), img)
-                    image_paths.append((str(temp_image_path), True))
-                doc.close()
-            
-            # Process each image (run in thread pool to not block event loop)
-            for idx, (image_path, should_delete) in enumerate(image_paths):
-                logger.info(f"Processing page {idx + 1}/{page_count}")
-                
-                # Run blocking GPU inference in thread pool
-                page_markdown = await asyncio.to_thread(
-                    self._run_inference_sync,
-                    image_path,
-                    output_path,
-                    base_size
-                )
-                
-                if page_markdown:
-                    if page_count > 1:
-                        all_markdown.append(f"--- Page {idx + 1} ---\n{page_markdown}")
-                    else:
+                    for page_num in range(page_count):
+                        await _check_cancelled()
+                        img = await in_background(self._render_page, doc, page_num)
+                        logger.info(f"Processing page {page_num + 1}/{page_count}")
+                        page_markdown = await read_page(img)
+                        if page_markdown and page_count > 1:
+                            page_markdown = f"--- Page {page_num + 1} ---\n{page_markdown}"
                         all_markdown.append(page_markdown)
-                
-                # Clean up temp image if needed
-                if should_delete:
-                    Path(image_path).unlink(missing_ok=True)
+                finally:
+                    await in_background(doc.close)
             
-            markdown = '\n\n'.join(all_markdown)
+            markdown = '\n\n'.join(text for text in all_markdown if text)
+            if not markdown:  # the AI step would make something up
+                raise InvalidDocumentError("No text was found in this document.", status_code=422)
             
             processing_time = int((time.time() - start_time) * 1000)
             
             metadata = OCRMetadata(
-                method="deepseek-ocr-2",
+                method="glm-ocr",
                 processing_time_ms=processing_time,
                 page_count=page_count,
                 gpu_used=self.device == "cuda",
-                model_version="deepseek-ai/DeepSeek-OCR-2"
+                model_version="@".join(OCR_MODELS["glm-ocr"])
             )
 
-            logger.info(f"DeepSeek-OCR-2 completed in {processing_time}ms, extracted {len(markdown)} chars")
+            logger.info(f"The OCR step took {processing_time}ms and read {len(markdown)} characters")
             return markdown, metadata
-            
-        except Exception as e:
-            logger.error(f"DeepSeek-OCR-2 failed: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            raise RuntimeError(f"OCR processing failed: {str(e)}")
     
     def unload_model(self):
-        """Temporarily unload model to free VRAM."""
-        if self.model is not None:
-            del self.model
-            del self.tokenizer
-            self.model = None
-            self.tokenizer = None
+        """Temporarily unload the model to free graphics memory."""
+        if self.reader is not None:
+            self.reader = None
+            gc.collect()  # parts of the model refer to each other, so it would stay in memory for a while
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            logger.info("DeepSeek-OCR-2 unloaded, VRAM freed")
+            logger.info("The OCR model is unloaded, and its graphics memory is free")
     
     def cleanup(self):
         """Cleanup model resources."""
@@ -279,12 +396,12 @@ class DeepSeekOCRAdapter:
 
 
 # Global instance
-ocr_adapter: Optional[DeepSeekOCRAdapter] = None
+ocr_adapter: Optional[OCRAdapter] = None
 
 
-def get_ocr_adapter() -> DeepSeekOCRAdapter:
+def get_ocr_adapter() -> OCRAdapter:
     """Get the global OCR adapter instance."""
     global ocr_adapter
     if ocr_adapter is None:
-        ocr_adapter = DeepSeekOCRAdapter()
+        ocr_adapter = OCRAdapter()
     return ocr_adapter

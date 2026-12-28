@@ -1,7 +1,6 @@
 """Light image preprocessing for OCR quality improvement."""
 import cv2
 import numpy as np
-from pathlib import Path
 from loguru import logger
 
 
@@ -45,7 +44,7 @@ def detect_skew_angle(image: np.ndarray) -> float:
         return float(np.median(angles))
         
     except Exception as e:
-        logger.warning(f"Skew detection failed: {e}")
+        logger.warning(f"Skew detection failed: {type(e).__name__}")
         return 0.0
 
 
@@ -91,75 +90,11 @@ def is_low_contrast(image: np.ndarray, threshold: float = 0.2) -> bool:
     return contrast < threshold
 
 
-def preprocess_image(image_path: Path, output_path: Path = None) -> Path:
-    """
-    Light preprocessing for OCR - preserves color, minimal processing.
-    
-    Steps:
-    1. Deskew if rotation > 1 degree
-    2. Upscale if resolution too low
-    3. Light contrast boost if needed
-    
-    Does NOT do:
-    - Grayscale conversion (model uses color)
-    - Binarization (harmful to vision model)
-    - Heavy denoising (blurs text)
-    """
-    logger.info(f"Preprocessing: {image_path.name}")
-    
-    # Read image (keep color)
-    img = cv2.imread(str(image_path))
-    if img is None:
-        logger.warning(f"Failed to read image: {image_path}")
-        return image_path
-    
-    original_shape = img.shape
-    modified = False
-    
-    # 1. Deskew if needed (rotation > 1 degree)
-    angle = detect_skew_angle(img)
-    if abs(angle) > 1.0:
-        logger.info(f"  Deskewing by {angle:.1f} degrees")
-        img = rotate_image(img, angle)
-        modified = True
-    
-    # 2. Upscale if too small (DeepSeek uses 1024 base size)
-    h, w = img.shape[:2]
-    min_dimension = 1024
-    if max(h, w) < min_dimension:
-        scale = min_dimension / max(h, w)
-        new_w = int(w * scale)
-        new_h = int(h * scale)
-        logger.info(f"  Upscaling from {w}x{h} to {new_w}x{new_h}")
-        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-        modified = True
-    
-    # 3. Light contrast boost if needed
-    if is_low_contrast(img):
-        logger.info("  Applying light contrast enhancement")
-        # Very mild contrast boost - alpha=1.1 (10% boost), beta=5 (brightness)
-        img = cv2.convertScaleAbs(img, alpha=1.1, beta=5)
-        modified = True
-    
-    # Save if modified, otherwise return original
-    if modified:
-        if output_path is None:
-            output_path = image_path.with_suffix('.preprocessed.png')
-        cv2.imwrite(str(output_path), img)
-        logger.info(f"  Saved preprocessed image: {output_path.name} ({img.shape[1]}x{img.shape[0]})")
-        return output_path
-    else:
-        logger.info("  No preprocessing needed")
-        return image_path
-
-
 def preprocess_image_memory(img: np.ndarray) -> np.ndarray:
     """
     In-memory preprocessing for when we already have numpy array.
     Returns preprocessed image without file I/O.
     """
-    original_shape = img.shape
-    
     # 1. Deskew if needed
     angle = detect_skew_angle(img)
     if abs(angle) > 1.0:

@@ -1,17 +1,14 @@
 """Main FastAPI application."""
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pathlib import Path
-import shutil
-import time
+import asyncio
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Request
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 import torch
 from loguru import logger
 
-from pydantic import BaseModel
-from config import settings, list_templates, list_templates_by_category, OCR_QUALITY_PRESETS
+from pydantic import BaseModel, Field
+from config import HOST, MAX_CONTEXT_WINDOW, PORTS, settings, list_templates, list_templates_by_category
 from models import (
-    HealthResponse,
     PDFAnalysis,
     OCRResult
 )
@@ -22,9 +19,13 @@ class ParseRequest(BaseModel):
     filename: str = "document"
     llm_model: str = "gpt-oss:latest"
     template: str = "resume"
-    context_window: int = 32768
-from ocr_adapter import get_ocr_adapter
-from llm_parser import get_llm_parser
+    context_window: int = Field(settings.context_window, ge=1024, le=MAX_CONTEXT_WINDOW)
+from ocr_adapter import InvalidDocumentError, JobCancelledError, ModelUnavailableError, get_ocr_adapter
+from llm_parser import LLMError, check_template, get_llm_parser
+from logs import job_numbers, log_failure
+import ollama_models
+from security import BlockOtherWebsites
+from uploads import clear_temp_dir, save_upload_to_job_dir
 
 
 @asynccontextmanager
@@ -32,20 +33,19 @@ async def lifespan(app: FastAPI):
     """Manage application lifecycle."""
     logger.info("Starting VisionIngest application")
     logger.info(f"CUDA available: {torch.cuda.is_available()}")
+    clear_temp_dir()
     
     ocr = get_ocr_adapter()
-    logger.info("Loading DeepSeek-OCR-2 model...")
-    success = ocr.load_model()
-    if not success:
-        logger.error("CRITICAL: Failed to load DeepSeek-OCR-2 model!")
-        raise RuntimeError("DeepSeek-OCR-2 model failed to load")
-    
-    logger.info("DeepSeek-OCR-2 model loaded successfully")
-    
+    logger.info("Loading the OCR model...")
+    # In the background, so the page works at once. It shows this, and also if it fails
+    loading = asyncio.create_task(ocr.load_model_async())
+
     yield
-    
+
     logger.info("Shutting down application")
-    ocr.cleanup()
+    await loading
+    await ocr.unload_model_async()
+    clear_temp_dir()
 
 
 app = FastAPI(
@@ -54,31 +54,31 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+
+OWN_NAMES = ["localhost", HOST]
+
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    BlockOtherWebsites,
+    own_pages={f"http://{name}:{port}" for name in OWN_NAMES for port in PORTS.values()},
 )
+# Refuse other names for this computer, so a website can't pose as the app's own address
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=OWN_NAMES)
 
 
 @app.get("/")
 async def root():
     """Root endpoint."""
     return {
-        "message": "Resume Parser API",
+        "message": settings.app_name,
         "version": settings.version,
         "docs": "/docs"
     }
 
 
-@app.get("/api/health")
-async def health_check():
-    """Health check endpoint with LIVE GPU and RAM info."""
+def hardware_info() -> dict:
+    """LIVE GPU and RAM info, in MB."""
     import psutil
-    ocr = get_ocr_adapter()
-    
+
     gpu_info = {}
     if torch.cuda.is_available():
         try:
@@ -110,12 +110,20 @@ async def health_check():
         "ram_used": ram.used // (1024 * 1024)
     }
     
+    return {**gpu_info, **ram_info}
+
+
+@app.get("/api/health")
+async def health_check():
+    """Health check endpoint with LIVE GPU and RAM info."""
+    ocr = get_ocr_adapter()
+    
     return {
         "status": "healthy",
         "cuda_available": torch.cuda.is_available(),
         "model_loaded": ocr.is_loaded(),
-        **gpu_info,
-        **ram_info
+        "ocr_model": ocr.state,
+        **hardware_info()
     }
 
 
@@ -132,30 +140,12 @@ async def get_templates():
     }
 
 
-@app.get("/api/ocr/quality-presets")
-async def get_ocr_quality_presets():
-    """List available OCR quality presets."""
-    presets = []
-    for key, value in OCR_QUALITY_PRESETS.items():
-        presets.append({
-            "id": key,
-            "base_size": value["base_size"],
-            "tokens": value["tokens"],
-            "description": value["description"],
-            "est_time": value["est_time"]
-        })
-    return {
-        "status": "success",
-        "presets": presets
-    }
-
-
 @app.get("/api/ollama/models")
 async def list_ollama_models():
     """List available Ollama models."""
     try:
         import ollama
-        response = ollama.list()
+        response = await ollama.AsyncClient(timeout=5).list()
         
         model_list = []
         if hasattr(response, 'models'):
@@ -172,104 +162,198 @@ async def list_ollama_models():
             "count": len(model_list)
         }
     except Exception as e:
-        logger.error(f"Failed to list Ollama models: {e}")
+        log_failure("The AI models couldn't be listed", e)
         return {
             "status": "error",
             "models": [],
             "count": 0,
-            "error": str(e)
+            "error": "Ollama isn't running."
         }
+
+
+@app.get("/api/ollama/library")
+async def list_downloadable_models():
+    """Popular, current models on Ollama's website that can run on this computer."""
+    try:
+        models = await ollama_models.library.models()
+    except ollama_models.ModelError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    hardware = hardware_info()
+    memory = [hardware.get(key, 0) * 1024 * 1024 for key in ("vram_total", "ram_total")]
+    result = []
+    for model in models:
+        sizes = [{**size, "fit": ollama_models.fit(size["bytes"], *memory)} for size in model["sizes"]]
+        sizes = [size for size in sizes if size["fit"] != "no"]
+        if sizes:
+            result.append({**model, "sizes": sizes})
+    return {"models": result}
+
+
+class ModelRequest(BaseModel):
+    name: str
+
+
+@app.get("/api/ollama/download")
+async def model_download_status():
+    """How far the download of an AI model is."""
+    return ollama_models.download.status()
+
+
+@app.post("/api/ollama/download")
+async def start_model_download(request: ModelRequest):
+    """Download an AI model into Ollama, in the background."""
+    try:
+        ollama_models.download.start(request.name.strip())
+    except ollama_models.ModelError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ollama_models.download.status()
+
+
+@app.post("/api/ollama/download/stop")
+async def stop_model_download():
+    """Stop the download. Ollama keeps the part it has."""
+    ollama_models.download.stop()
+    return ollama_models.download.status()
 
 
 @app.post("/api/ocr/analyze", response_model=PDFAnalysis)
 async def analyze_pdf(file: UploadFile = File(...)):
     """Analyze PDF to determine if OCR is needed."""
-    if not file.filename.endswith('.pdf'):
-        raise HTTPException(status_code=400, detail="Only PDF files allowed")
-    
-    temp_path = settings.temp_dir / f"analyze_{int(time.time())}_{file.filename}"
-    
     try:
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        
-        ocr = get_ocr_adapter()
-        analysis = await ocr.analyze_pdf(temp_path)
-        return analysis
-        
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        with save_upload_to_job_dir(file, allowed_extensions=[".pdf"]) as (temp_path, _job_dir):
+            ocr = get_ocr_adapter()
+            return await ocr.analyze_pdf(temp_path)
+    except HTTPException:
+        raise
+    except InvalidDocumentError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        log_failure("A PDF couldn't be checked", e)
+        raise HTTPException(status_code=500, detail="Something went wrong with this document. The server window shows where.")
 
 
 @app.post("/api/ocr/extract")
 async def extract_only(
-    file: UploadFile = File(...),
-    quality: str = "base"
+    request: Request,
+    file: UploadFile = File(...)
 ):
     """
     Extract markdown only (no LLM parsing).
-    Used in Low VRAM mode for batch OCR.
-    
-    Args:
-        quality: OCR quality preset ('tiny', 'small', 'base', 'large')
+    Used in Batch and Low VRAM mode.
     """
-    allowed_ext = ['.pdf', '.png', '.jpg', '.jpeg', '.webp']
-    file_ext = Path(file.filename).suffix.lower()
-    if file_ext not in allowed_ext:
-        raise HTTPException(status_code=400, detail=f"Only PDF and image files allowed")
-    
-    temp_path = settings.temp_dir / f"extract_{int(time.time())}_{file.filename}"
-    
+    job = next(job_numbers)
+    ocr = get_ocr_adapter()
+    my_gen = ocr.cancel_generation
     try:
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        
-        ocr = get_ocr_adapter()
-        
-        # Reload model if it was unloaded
-        if not ocr.is_loaded():
-            logger.info("Reloading DeepSeek-OCR-2 model...")
-            ocr.load_model()
-        
-        markdown, metadata = await ocr.extract_markdown(temp_path, quality=quality)
-        
-        return {
-            "status": "success",
-            "filename": file.filename,
-            "markdown": markdown,
-            "metadata": metadata.dict()
-        }
-        
+        with save_upload_to_job_dir(file) as (temp_path, _job_dir):
+            logger.info(f"Job {job}: reading {file.size} bytes")
+            
+            markdown, metadata = await ocr.extract_markdown(
+                temp_path,
+                is_cancelled=request.is_disconnected,
+                cancel_generation=my_gen,
+            )
+            
+            return {
+                "status": "success",
+                "filename": file.filename,
+                "markdown": markdown,
+                "metadata": metadata.model_dump()
+            }
+    except HTTPException:
+        raise
+    except InvalidDocumentError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ModelUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except JobCancelledError:
+        logger.info(f"Job {job}: stopped before finishing")
+        raise HTTPException(status_code=499, detail="Job cancelled")
     except Exception as e:
-        logger.error(f"OCR extraction failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        log_failure(f"Job {job}, reading", e)
+        raise HTTPException(status_code=500, detail="Something went wrong with this document. The server window shows where.")
+
+
+@app.post("/api/ocr/cancel")
+async def cancel_ocr():
+    """Ask the currently running OCR job to stop before its next page."""
+    ocr = get_ocr_adapter()
+    ocr.request_cancel()
+    return {"status": "success"}
 
 
 @app.post("/api/ocr/unload")
 async def unload_ocr():
-    """Unload DeepSeek-OCR-2 to free VRAM."""
+    """Unload the OCR model to free VRAM."""
     ocr = get_ocr_adapter()
-    ocr.unload_model()
-    return {"status": "success", "message": "DeepSeek-OCR-2 unloaded, VRAM freed"}
+    await ocr.unload_model_async()
+    return {"status": "success", "message": "OCR model unloaded, VRAM freed"}
+
+
+@app.post("/api/llm/unload")
+async def unload_llm():
+    """Take the AI models this app used out of VRAM. Models of other programs stay."""
+    await get_llm_parser().unload_models()
+    return {"status": "success"}
+
+
+async def _run_cancellable_parse(
+    request: Request,
+    ocr,
+    my_gen: int,
+    parse_coro,
+):
+    """Run the LLM parse step, aborting immediately if Stop was pressed or the client disconnected."""
+    if ocr.cancel_generation != my_gen or await request.is_disconnected():
+        parse_coro.close()
+        raise JobCancelledError("Job cancelled")
+
+    parse_task = asyncio.create_task(parse_coro)
+    ocr.register_cancellable_task(parse_task)
+
+    async def _watch_disconnect():
+        while not parse_task.done():
+            if ocr.cancel_generation != my_gen or await request.is_disconnected():
+                parse_task.cancel()
+                return
+            await asyncio.sleep(0.1)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        return await parse_task
+    except asyncio.CancelledError:
+        raise JobCancelledError("Job cancelled")
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
 
 
 @app.post("/api/llm/parse")
-async def parse_markdown_only(request: ParseRequest):
+async def parse_markdown_only(http_request: Request, request: ParseRequest):
     """
     Parse markdown to JSON (no OCR).
     Used in Low VRAM mode after batch OCR.
     """
+    job = next(job_numbers)
+    ocr = get_ocr_adapter()
+    my_gen = ocr.cancel_generation
     try:
+        logger.info(f"Job {job}: AI step for {len(request.markdown)} characters")
         parser = get_llm_parser()
-        parsed_data = await parser.parse_markdown(
-            request.markdown,
-            model=request.llm_model,
-            template=request.template,
-            num_predict=request.context_window
+        parsed_data = await _run_cancellable_parse(
+            http_request,
+            ocr,
+            my_gen,
+            parser.parse_markdown(
+                request.markdown,
+                model=request.llm_model,
+                template=request.template,
+                context_window=request.context_window,
+            ),
         )
         
         return {
@@ -278,107 +362,93 @@ async def parse_markdown_only(request: ParseRequest):
             "parsed_data": parsed_data
         }
         
+    except HTTPException:
+        raise
+    except JobCancelledError:
+        logger.info(f"Job {job}: stopped before finishing")
+        raise HTTPException(status_code=499, detail="Job cancelled")
+    except LLMError as e:
+        raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
-        logger.error(f"LLM parsing failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        log_failure(f"Job {job}, AI step", e)
+        raise HTTPException(status_code=500, detail="Something went wrong with this document. The server window shows where.")
 
 
 @app.post("/api/ocr/process", response_model=OCRResult)
 async def process_file(
+    request: Request,
     file: UploadFile = File(...),
     llm_model: str = "gpt-oss:latest",
     template: str = "resume",
-    context_window: int = 32768,
-    quality: str = "base"
+    context_window: int = Query(settings.context_window, ge=1024, le=MAX_CONTEXT_WINDOW)
 ):
     """
     Process PDF or image with two-step pipeline:
-    1. DeepSeek-OCR-2 (Eyes) - Extract markdown from file
+    1. GLM-OCR (Eyes) - Extract markdown from file
     2. LLM/Ollama (Brain) - Parse markdown into JSON using selected template
-    
-    Args:
-        quality: OCR quality preset ('tiny', 'small', 'base', 'large')
     
     Args:
         file: PDF or image file to process
         llm_model: Ollama model to use for parsing (e.g., "gpt-oss:latest")
         template: Document template to use (e.g., "resume", "receipt")
-        context_window: Max tokens for LLM output (default 8192)
+        context_window: Tokens the AI model can hold at once: the document and the answer
     """
-    allowed_ext = ['.pdf', '.png', '.jpg', '.jpeg', '.webp']
-    file_ext = Path(file.filename).suffix.lower()
-    if file_ext not in allowed_ext:
-        raise HTTPException(status_code=400, detail=f"Only PDF and image files allowed: {', '.join(allowed_ext)}")
-    
-    file.file.seek(0, 2)
-    file_size = file.file.tell()
-    file.file.seek(0)
-    
-    if file_size > settings.max_file_size:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large. Max size: {settings.max_file_size / 1024 / 1024}MB"
-        )
-    
-    temp_path = settings.temp_dir / f"process_{int(time.time())}_{file.filename}"
+    check_template(template)  # before the slow OCR step
+    job = next(job_numbers)
+    ocr = get_ocr_adapter()
+    my_gen = ocr.cancel_generation
     
     try:
-        logger.info(f"Processing file: {file.filename} with template: {template}, LLM: {llm_model}")
-        
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        
-        # Step 1: Eyes - Extract markdown with DeepSeek-OCR-2
-        ocr = get_ocr_adapter()
-        markdown, metadata = await ocr.extract_markdown(temp_path, quality=quality)
-        
-        logger.info(f"Step 1 complete: Extracted {len(markdown)} chars of markdown")
-        
-        # Step 2: Brain - Parse markdown with LLM using selected template
-        parser = get_llm_parser()
-        parsed_data = await parser.parse_markdown(
-            markdown, 
-            model=llm_model, 
-            template=template,
-            num_predict=context_window
-        )
-        
-        logger.info(f"Step 2 complete: Parsed into JSON with {len(parsed_data)} keys")
-        
-        # Build result
-        warnings = []
-        if not parsed_data.get("personal_info"):
-            warnings.append("No personal info extracted")
-        if not parsed_data.get("experience"):
-            warnings.append("No experience extracted")
-        if not parsed_data.get("education"):
-            warnings.append("No education extracted")
-        
-        result = OCRResult(
-            status="success",
-            raw_output=markdown,
-            parsed_data=parsed_data,
-            metadata=metadata,
-            warnings=warnings
-        )
-        
-        logger.info(f"Processing completed: {file.filename}")
-        return result
-        
+        with save_upload_to_job_dir(file) as (temp_path, _job_dir):
+            logger.info(f"Job {job}: {file.size} bytes, template: {template}, LLM: {llm_model}")
+            
+            # Step 1: Eyes - Extract markdown with GLM-OCR
+            markdown, metadata = await ocr.extract_markdown(
+                temp_path,
+                is_cancelled=request.is_disconnected,
+                cancel_generation=my_gen,
+            )
+            
+            logger.info(f"Job {job}: read {len(markdown)} characters")
+            
+            # Step 2: Brain - Parse markdown with LLM using selected template
+            parser = get_llm_parser()
+            parsed_data = await _run_cancellable_parse(
+                request,
+                ocr,
+                my_gen,
+                parser.parse_markdown(
+                    markdown, 
+                    model=llm_model, 
+                    template=template,
+                    context_window=context_window
+                ),
+            )
+            
+            logger.info(f"Job {job}: the AI found {len(parsed_data)} fields")
+            
+            result = OCRResult(
+                status="success",
+                raw_output=markdown,
+                parsed_data=parsed_data,
+                metadata=metadata,
+                warnings=[f"Nothing found for: {field}" for field in parser.empty_fields(template, parsed_data)]
+            )
+            
+            logger.info(f"Job {job}: done")
+            return result
+            
+    except HTTPException:
+        raise
+    except InvalidDocumentError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ModelUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except JobCancelledError:
+        logger.info(f"Job {job}: stopped before finishing")
+        raise HTTPException(status_code=499, detail="Job cancelled")
+    except LLMError as e:
+        raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
-        logger.error(f"Processing failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
-    
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(
-        "backend.main:app",
-        host=settings.host,
-        port=settings.port,
-        reload=settings.debug
-    )
+        log_failure(f"Job {job}", e)
+        raise HTTPException(status_code=500, detail="Something went wrong with this document. The server window shows where.")

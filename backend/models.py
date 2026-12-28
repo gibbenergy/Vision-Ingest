@@ -1,4 +1,4 @@
-"""Pydantic models for resume data."""
+"""Pydantic models for VisionIngest API responses."""
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
@@ -15,7 +15,7 @@ class OCRMetadata(BaseModel):
 class OCRResult(BaseModel):
     """Result from OCR + LLM processing."""
     status: str
-    raw_output: str  # Markdown from DeepSeek-OCR-2
+    raw_output: str  # Markdown from the OCR model
     parsed_data: Dict[str, Any]  # JSON from LLM
     metadata: OCRMetadata
     warnings: List[str] = Field(default_factory=list)
@@ -28,10 +28,3 @@ class PDFAnalysis(BaseModel):
     page_count: int
     estimated_time_ms: int
     text_extractability_score: float
-
-
-class HealthResponse(BaseModel):
-    """Health check response."""
-    status: str
-    cuda_available: bool
-    model_loaded: bool
